@@ -1,0 +1,9 @@
+[build]
+  publish = "public"
+  functions = "netlify/functions"
+
+# Ссылки вида /r/ABC123 открывают главную страницу (роутинг на клиенте)
+[[redirects]]
+  from = "/r/*"
+  to = "/index.html"
+  status = 200

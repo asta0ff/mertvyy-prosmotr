@@ -1,0 +1,9 @@
+# Blueprint для Render: New → Blueprint → выберите репозиторий
+services:
+  - type: web
+    name: mertvyy-prosmotr
+    runtime: node
+    plan: free
+    buildCommand: echo "no dependencies"
+    startCommand: node server.js
+    healthCheckPath: /healthz

@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#120c0b">
+  <title>Мёртвый просмотр — смотрим вместе</title>
+  <meta name="description" content="Создай комнату, отправь ссылку друзьям и смотрите фильмы, мультфильмы и сериалы одновременно — с общим чатом и синхронной паузой.">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%23ffb547'/><path d='M24 18l24 14-24 14z' fill='%23120c0b'/></svg>">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700&family=Unbounded:wght@500;700;900&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="grain" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <a class="brand" href="/" data-home>
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span>Мёртвый просмотр</span>
+    </a>
+    <div class="conn" id="conn" data-state="idle"><span class="dot"></span><span id="connText">Не в комнате</span></div>
+  </header>
+
+  <!-- ===== HOME ===== -->
+  <main id="home" class="home">
+    <section class="hero">
+      <p class="eyebrow">Онлайн-кинозал для своих</p>
+      <h1>Смотрим<br><em>вместе</em>,<br>даже если&nbsp;далеко.</h1>
+      <p class="lead">Создай комнату, скинь ссылку друзьям — и фильм, мультфильм или серия идут у всех одновременно. Пауза, перемотка и чат — общие.</p>
+    </section>
+
+    <section class="ticket" aria-label="Создать или открыть комнату">
+      <div class="ticket-main">
+        <label class="field">
+          <span>Как тебя зовут</span>
+          <input id="homeName" maxlength="32" placeholder="Например, Аня" autocomplete="nickname">
+        </label>
+        <div class="ticket-actions">
+          <button id="createBtn" class="btn btn-primary btn-lg">
+            <span>Создать комнату</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </button>
+          <button id="publicBtn" type="button" class="btn btn-ghost btn-lg">Войти в публичную комнату</button>
+        </div>
+        <p class="form-error" id="homeError" role="alert"></p>
+      </div>
+      <div class="ticket-stub">
+        <span class="stub-label">Есть код?</span>
+        <form id="joinForm" class="join">
+          <input id="joinCode" maxlength="12" placeholder="ABC123" autocomplete="off" spellcheck="false" aria-label="Код комнаты">
+          <button class="btn btn-ghost">Войти</button>
+        </form>
+      </div>
+    </section>
+
+    <section class="sources" aria-label="Что можно смотреть">
+      <article style="--i:0"><b>YouTube</b><span>Любая ссылка на видео — фильмы, мультики, трейлеры.</span></article>
+      <article style="--i:1"><b>Rutube</b><span>Ссылка на ролик с rutube.ru.</span></article>
+      <article style="--i:2"><b>Прямая ссылка</b><span>Файлы .mp4, .webm и потоки .m3u8 — в том числе серии аниме.</span></article>
+      <article style="--i:3"><b>Свой файл</b><span>Фильм или серия аниме с компьютера, с субтитрами .srt / .vtt / .ass. Синхронизация общая.</span></article>
+    </section>
+  </main>
+
+  <!-- ===== ROOM ===== -->
+  <main id="room" class="room" hidden>
+    <section class="stage">
+      <div class="screen" id="screen">
+        <div class="screen-empty" id="screenEmpty">
+          <div class="reel" aria-hidden="true"></div>
+          <h2>Экран пока пуст</h2>
+          <p>Вставь ссылку на YouTube, Rutube или видеофайл ниже — она включится у всех в комнате.</p>
+        </div>
+        <div class="player-host" id="playerHost"></div>
+        <div class="overlay" id="overlay" hidden>
+          <button class="btn btn-primary btn-lg" id="overlayBtn">▶ Подключиться к просмотру</button>
+          <p id="overlayText">Браузер не дал включить видео автоматически — нажми, чтобы догнать остальных.</p>
+        </div>
+      </div>
+
+      <div class="now">
+        <div class="now-title">
+          <span class="label">Сейчас на экране</span>
+          <strong id="nowTitle">—</strong>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="resyncBtn" title="Подтянуть позицию к остальным" disabled>⟳ Синхронизировать</button>
+      </div>
+
+      <div class="tools" id="tools" hidden>
+        <label class="btn btn-ghost btn-sm file-btn" title="Загрузить субтитры (.srt, .vtt, .ass) — только для тебя">
+          💬 Субтитры
+          <input type="file" id="subsInput" accept=".srt,.vtt,.ass,.ssa,text/vtt" hidden>
+        </label>
+        <button type="button" class="btn btn-ghost btn-sm" id="subsOffBtn" hidden>Убрать субтитры</button>
+        <label class="tool-select" id="audioWrap" hidden>
+          <span>Озвучка</span>
+          <select id="audioSelect"></select>
+        </label>
+      </div>
+
+      <form class="source" id="sourceForm">
+        <input id="sourceUrl" placeholder="Ссылка: youtube.com/…, rutube.ru/video/…, или файл .mp4 / .m3u8" autocomplete="off" spellcheck="false">
+        <button class="btn btn-primary">Включить</button>
+        <label class="btn btn-ghost file-btn">
+          Свой файл
+          <input type="file" id="fileInput" accept="video/*,.mkv,.mp4,.webm,.mov,.m4v" hidden>
+        </label>
+      </form>
+      <p class="form-error" id="sourceError" role="alert"></p>
+      <p class="hint"><span id="hintText">Управлять плеером может любой в комнате: пауза, перемотка и смена видео сразу видны всем.</span> Используй видео, к которому у вас есть законный доступ.</p>
+    </section>
+
+    <aside class="side">
+      <div class="roomcard">
+        <div class="roomcard-row">
+          <div>
+            <span class="label" id="roomTitleLabel">Комната</span>
+            <strong class="code" id="roomCode">——————</strong>
+          </div>
+          <button class="btn btn-primary btn-sm" id="shareBtn">Пригласить</button>
+        </div>
+        <div class="people">
+          <span class="label">В зале · <b id="peopleCount">0</b></span>
+          <ul id="people"></ul>
+        </div>
+        <div class="mode-badge" id="modeBadge"></div>
+        <div class="roomcard-actions">
+          <button class="link" id="settingsBtn">⚙ Настройки комнаты</button>
+          <button class="link" id="renameBtn">Сменить имя</button>
+          <button class="link danger" id="leaveBtn">Выйти из комнаты</button>
+        </div>
+      </div>
+
+      <div class="chat">
+        <div class="chat-log" id="chatLog" aria-live="polite">
+          <p class="chat-empty">Здесь будет чат. Напиши первым!</p>
+        </div>
+        <form class="chat-form" id="chatForm">
+          <input id="chatInput" maxlength="500" placeholder="Сообщение…" autocomplete="off">
+          <button class="btn btn-primary btn-icon" aria-label="Отправить">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12l16-8-6 16-2-7z"/></svg>
+          </button>
+        </form>
+      </div>
+    </aside>
+  </main>
+
+  <!-- ===== NAME DIALOG ===== -->
+  <div class="modal" id="nameModal" hidden>
+    <form class="modal-card" id="nameForm">
+      <span class="label" id="nameModalLabel">Вход в комнату</span>
+      <h2 id="nameModalTitle">Как тебя зовут?</h2>
+      <input id="nameInput" maxlength="32" placeholder="Твоё имя" autocomplete="nickname" required>
+      <button class="btn btn-primary btn-lg">Войти в зал</button>
+    </form>
+  </div>
+
+  <!-- ===== PUBLIC ROOMS ===== -->
+  <div class="modal" id="publicModal" hidden>
+    <div class="modal-card public-card">
+      <span class="label">Открытые комнаты</span>
+      <h2>Публичные комнаты</h2>
+      <ul class="public-list" id="publicList"></ul>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="publicRefresh">Обновить</button>
+        <button type="button" class="btn btn-primary" id="publicClose">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== SETTINGS DIALOG ===== -->
+  <div class="modal" id="settingsModal" hidden>
+    <form class="modal-card settings-card" id="settingsForm">
+      <span class="label">Комната <b id="setCode"></b></span>
+      <h2>Настройки комнаты</h2>
+      <p class="hint" id="setRole" style="margin:0"></p>
+
+      <label class="field">
+        <span>Название комнаты</span>
+        <input id="setTitle" maxlength="60" placeholder="Например, Вечер аниме" autocomplete="off">
+      </label>
+
+      <fieldset class="field radios" id="setModeBox">
+        <legend>Кто управляет плеером</legend>
+        <label class="radio"><input type="radio" name="setMode" value="all"> <span><b>Любой</b>пауза, перемотка и смена видео — у всех</span></label>
+        <label class="radio"><input type="radio" name="setMode" value="leader"> <span><b>Только лидер</b>остальные просто смотрят в окне плеера</span></label>
+      </fieldset>
+
+      <fieldset class="field radios" id="setVisBox">
+        <legend>Доступ в комнату</legend>
+        <label class="radio"><input type="radio" name="setVis" value="private"> <span><b>Приватная</b>вход только по ссылке или коду</span></label>
+        <label class="radio"><input type="radio" name="setVis" value="public"> <span><b>Публичная</b>комната видна в списке «Войти в публичную комнату»</span></label>
+      </fieldset>
+
+      <label class="field">
+        <span>Лидер</span>
+        <select id="setLeader"></select>
+      </label>
+
+      <p class="form-error" id="setError" role="alert"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="setCancel">Отмена</button>
+        <button class="btn btn-primary" id="setSave">Сохранить</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <footer class="foot">Мёртвый просмотр · совместный просмотр без регистрации</footer>
+
+  <script src="/app.js" type="module"></script>
+</body>
+</html>
