@@ -19,6 +19,67 @@ const MAX_MESSAGES = 500;
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const SOURCE_TYPES = new Set(["youtube", "rutube", "video", "file"]);
 
+// ---------- защита ----------
+const MAX_ROOMS = 2000;          // не больше комнат на сервере (защита от спама)
+const MAX_MEMBERS = 50;          // не больше людей в одной комнате
+const TRUST_PROXY = process.env.TRUST_PROXY !== "0"; // за прокси Render берём IP из X-Forwarded-For
+
+// Заголовки безопасности. Разрешены только нужные внешние источники: YouTube, Rutube, hls.js (jsDelivr), Google Fonts.
+const SEC_HEADERS = {
+  "content-security-policy": [
+    "default-src 'self'",
+    "script-src 'self' https://cdn.jsdelivr.net https://www.youtube.com https://s.ytimg.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src https://fonts.gstatic.com",
+    "img-src 'self' data: blob: https:",
+    "media-src 'self' blob: https: http:",
+    "connect-src 'self' https: http:",
+    "frame-src https://www.youtube.com https://www.youtube-nocookie.com https://rutube.ru",
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; "),
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "strict-origin-when-cross-origin",
+  "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=()",
+  "cross-origin-opener-policy": "same-origin",
+};
+
+function clientIp(req) {
+  if (TRUST_PROXY) {
+    const xf = req.headers["x-forwarded-for"];
+    if (xf) return String(xf).split(",")[0].trim().slice(0, 64);
+  }
+  return req.socket.remoteAddress || "unknown";
+}
+
+// Простой ограничитель частоты запросов (окно по времени)
+const buckets = new Map();
+function hit(key, windowMs) {
+  const now = Date.now();
+  let b = buckets.get(key);
+  if (!b || b.reset <= now) {
+    if (buckets.size > 50000) buckets.clear();
+    b = { count: 0, reset: now + windowMs };
+    buckets.set(key, b);
+  }
+  return ++b.count;
+}
+function peek(key) {
+  const b = buckets.get(key);
+  return b && b.reset > Date.now() ? b.count : 0;
+}
+function limit(key, max, windowMs, message = "Слишком часто. Подождите немного.") {
+  if (hit(key, windowMs) > max) throw new HttpError(429, message);
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, b] of buckets) if (b.reset <= now) buckets.delete(k);
+}, 60000).unref();
+
 // ---------- хранилище ----------
 /** @type {Map<string, any>} */
 const rooms = new Map();
@@ -128,6 +189,15 @@ function getRoom(rawId) {
   return room;
 }
 
+function getRoomOrMiss(rawId, ip) {
+  try {
+    return getRoom(rawId);
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 404) hit(`miss:${ip}`, 60000);
+    throw e;
+  }
+}
+
 function addMessage(room, { clientId = null, name, kind, body }) {
   const msg = { id: ++room.lastMsgId, clientId, name, kind, body, createdAt: Date.now() };
   room.messages.push(msg);
@@ -168,6 +238,10 @@ function sync(room, body) {
 
   const prev = room.members.get(clientId);
   const isNew = !prev || prev.lastSeen < now - MEMBER_TTL_MS;
+  if (isNew) {
+    const active = [...room.members.values()].filter((m) => m.lastSeen > now - MEMBER_TTL_MS).length;
+    if (active >= MAX_MEMBERS) throw new HttpError(403, "В комнате слишком много людей.");
+  }
   touchMember(room, clientId, name, now);
   if (isNew) addMessage(room, { name: "Мёртвый просмотр", kind: "system", body: `${name} зашёл в зал` });
 
@@ -300,6 +374,7 @@ function postMessage(room, body) {
   const name = cleanName(body.name);
   const text = String(body.text ?? "").trim().slice(0, 500);
   if (!text) throw new HttpError(400, "Пустое сообщение.");
+  limit(`chat:${clientId}`, 15, 10000, "Слишком много сообщений. Подождите немного.");
   touchMember(room, clientId, name, Date.now());
   return { message: addMessage(room, { clientId, name, kind: "chat", body: text }) };
 }
@@ -334,19 +409,24 @@ async function readBody(req) {
 async function handleApi(req, res, pathname) {
   const parts = pathname.replace(/^\/api\/rooms\/?/, "").split("/").filter(Boolean);
   const [rawId, action] = parts;
+  const ip = clientIp(req);
+  limit(`api:${ip}`, 300, 10000);                       // общий лимит запросов с одного IP
+  if (peek(`miss:${ip}`) > 30) throw new HttpError(429, "Слишком много неверных кодов комнаты. Подождите минуту.");
   let data;
   if (!rawId) {
     if (req.method !== "POST") throw new HttpError(405, "Метод не поддерживается.");
+    limit(`new:${ip}`, 10, 60000, "Слишком много новых комнат. Подождите минуту.");
+    if (rooms.size >= MAX_ROOMS) throw new HttpError(503, "Сервер переполнен, попробуйте позже.");
     data = createRoom(await readBody(req));
   } else if (rawId === "public" && !action) {
     if (req.method !== "GET") throw new HttpError(405, "Метод не поддерживается.");
     data = publicRooms();
   } else if (!action) {
     if (req.method !== "GET") throw new HttpError(405, "Метод не поддерживается.");
-    data = { room: roomDto(getRoom(rawId)) };
+    data = { room: roomDto(getRoomOrMiss(rawId, ip)) };
   } else {
     if (req.method !== "POST") throw new HttpError(405, "Метод не поддерживается.");
-    const room = getRoom(rawId);
+    const room = getRoomOrMiss(rawId, ip);
     const body = await readBody(req);
     switch (action) {
       case "sync": data = sync(room, body); break;
@@ -402,6 +482,8 @@ function serveStatic(res, pathname) {
 // ---------- сервер ----------
 const server = http.createServer(async (req, res) => {
   try {
+    for (const [k, v] of Object.entries(SEC_HEADERS)) res.setHeader(k, v);
+    if (req.headers["x-forwarded-proto"] === "https") res.setHeader("strict-transport-security", "max-age=31536000");
     const { pathname } = new URL(req.url, "http://localhost");
     if (pathname === "/healthz") {
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
