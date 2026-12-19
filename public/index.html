@@ -102,6 +102,7 @@
       <form class="source" id="sourceForm">
         <input id="sourceUrl" placeholder="Ссылка: youtube.com/…, rutube.ru/video/…, или файл .mp4 / .m3u8" autocomplete="off" spellcheck="false">
         <button class="btn btn-primary">Включить</button>
+        <button type="button" class="btn btn-ghost" id="queueAddBtn" title="Добавить ссылку в плейлист: включится после текущего видео">В плейлист</button>
         <label class="btn btn-ghost file-btn">
           Свой файл
           <input type="file" id="fileInput" accept="video/*,.mkv,.mp4,.webm,.mov,.m4v" hidden>
@@ -109,6 +110,17 @@
       </form>
       <p class="form-error" id="sourceError" role="alert"></p>
       <p class="hint"><span id="hintText">Управлять плеером может любой в комнате: пауза, перемотка и смена видео сразу видны всем.</span> Используй видео, к которому у вас есть законный доступ.</p>
+      <div class="queue" id="queueBox">
+        <div class="queue-head">
+          <span class="label">Плейлист · <b id="queueCount">0</b></span>
+          <span class="queue-actions">
+            <button type="button" class="link" id="queueNext">⏭ Следующее</button>
+            <button type="button" class="link danger" id="queueClear">Очистить</button>
+          </span>
+        </div>
+        <ol class="queue-list" id="queueList"></ol>
+        <p class="queue-empty" id="queueEmpty">Пусто. Вставь ссылку и нажми «В плейлист» — следующее видео включится само, когда закончится текущее.</p>
+      </div>
     </section>
 
     <aside class="side">
@@ -156,6 +168,19 @@
     </form>
   </div>
 
+  <div class="modal" id="pwModal" hidden>
+    <form class="modal-card" id="pwForm">
+      <span class="label">Комната закрыта</span>
+      <h2>Введи пароль</h2>
+      <input id="pwInput" type="password" maxlength="64" placeholder="Пароль комнаты" autocomplete="off" required>
+      <p class="form-error" id="pwError" role="alert"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="pwCancel">Назад</button>
+        <button class="btn btn-primary" id="pwBtn">Войти</button>
+      </div>
+    </form>
+  </div>
+
   <!-- ===== PUBLIC ROOMS ===== -->
   <div class="modal" id="publicModal" hidden>
     <div class="modal-card public-card">
@@ -192,6 +217,13 @@
         <label class="radio"><input type="radio" name="setVis" value="private"> <span><b>Приватная</b>вход только по ссылке или коду</span></label>
         <label class="radio"><input type="radio" name="setVis" value="public"> <span><b>Публичная</b>комната видна в списке «Войти в публичную комнату»</span></label>
       </fieldset>
+
+      <label class="field">
+        <span>Пароль комнаты</span>
+        <input id="setPassword" type="text" maxlength="64" placeholder="Придумай пароль или оставь пустым" autocomplete="off">
+        <small class="hint" id="setPassHint"></small>
+      </label>
+      <label class="radio"><input type="checkbox" id="setPassClear"> <span><b>Убрать пароль</b></span></label>
 
       <label class="field">
         <span>Лидер</span>

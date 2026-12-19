@@ -37,6 +37,8 @@ async function api(path, body, method = "POST") {
   if (!res.ok) {
     const err = new Error(data.error || `Ошибка сервера (${res.status})`);
     err.status = res.status;
+    err.code = data.code;
+    if (res.status === 401 && data.code === "locked") onLocked();
     throw err;
   }
   return data;
@@ -98,6 +100,8 @@ const S = {
   overlay: false,
   localFiles: new Map(), // file name -> object URL
   modalMode: "join",
+  qv: -1,
+  advancing: null,
   members: [],
   lastDenyToast: 0,
 };
@@ -774,6 +778,10 @@ function describeChange(prev, room) {
 }
 
 function onRoom(room) {
+  if ((room.qv || 0) >= S.qv) {
+    S.qv = room.qv || 0;
+    renderQueue(room);
+  }
   if (room.version < S.knownVersion) return; // stale response
   const prev = S.room;
   S.room = room;
@@ -797,7 +805,7 @@ function onRoom(room) {
 
 function schedulePoll(delay) {
   clearTimeout(S.pollTimer);
-  if (!S.active) return;
+  if (!S.active || S.paused) return;
   if (delay == null) delay = document.hidden ? POLL_HIDDEN_MS : S.failCount ? Math.min(8000, POLL_MS * (S.failCount + 1)) : POLL_MS;
   S.pollTimer = setTimeout(poll, delay);
 }
@@ -817,8 +825,10 @@ async function poll() {
     renderMembers(data.members, data.room);
     addMessages(data.messages);
     onRoom(data.room);
+    maybeAdvance();
   } catch (e) {
     if (!S.active || S.roomId !== roomId) return;
+    if (e.code === "locked") return;
     if (e.status === 404) {
       exitRoom(false);
       goHome("Комната не найдена — проверь код или создай новую.");
@@ -834,7 +844,7 @@ async function poll() {
 
 function renderRoomMeta(room) {
   const title = room.title || "";
-  $("roomTitleLabel").textContent = title || "Комната";
+  $("roomTitleLabel").textContent = (room.locked ? "🔒 " : "") + (title || "Комната");
   document.title = `${title || "Комната " + S.roomId} — Мёртвый просмотр`;
   const badge = $("modeBadge");
   badge.textContent = "";
@@ -932,6 +942,9 @@ function resetRoomUi() {
   $("modeBadge").textContent = "";
   $("roomTitleLabel").textContent = "Комната";
   $("settingsModal").hidden = true;
+  $("queueList").innerHTML = "";
+  $("queueCount").textContent = "0";
+  S.queueKey = "";
   $("sourceForm").classList.remove("locked");
   $("screen").classList.remove("viewer-mode");
   S.members = [];
@@ -945,12 +958,59 @@ function showRoomView(code) {
   document.title = `Комната ${code} — Мёртвый просмотр`;
 }
 
+// ---------- пароль комнаты ----------
+function onLocked() {
+  if (!S.roomId || S.paused) return;
+  S.paused = true;
+  clearTimeout(S.pollTimer);
+  clearTimeout(S.reportTimer);
+  S.reportTimer = null;
+  destroyPlayer();
+  S.playerKey = "";
+  S.room = null;
+  S.knownVersion = -1;
+  S.appliedVersion = -1;
+  S.lastMsgId = 0;
+  S.seenMsgIds = new Set();
+  S.qv = -1;
+  resetRoomUi();
+  setConn("idle", "Нужен пароль");
+  $("pwError").textContent = "";
+  $("pwInput").value = "";
+  $("pwModal").hidden = false;
+  setTimeout(() => $("pwInput").focus(), 50);
+}
+
+$("pwForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const password = $("pwInput").value;
+  if (!password || !S.roomId) return;
+  $("pwBtn").disabled = true;
+  try {
+    await api(`/${S.roomId}/join`, { clientId, name: myName, password });
+    $("pwModal").hidden = true;
+    S.paused = false;
+    setConn("connecting", "Подключение…");
+    poll();
+  } catch (err) {
+    $("pwError").textContent = err.message;
+    $("pwInput").select();
+  } finally {
+    $("pwBtn").disabled = false;
+  }
+};
+$("pwCancel").onclick = () => {
+  exitRoom(true);
+  goHome();
+};
+
 function enterRoom(code) {
   exitRoom(false);
   Object.assign(S, {
     roomId: code, active: true, room: null, knownVersion: -1, appliedVersion: -1,
-    seenMsgIds: new Set(), lastMsgId: 0, failCount: 0, playerKey: "", sawSeek: false,
+    seenMsgIds: new Set(), lastMsgId: 0, failCount: 0, playerKey: "", sawSeek: false, paused: false, qv: -1, advancing: null,
   });
+  $("pwModal").hidden = true;
   resetRoomUi();
   showRoomView(code);
   setConn("connecting", "Подключение…");
@@ -968,6 +1028,8 @@ function exitRoom(notify = true) {
     }).catch(() => {});
   }
   S.active = false;
+  S.paused = false;
+  $("pwModal").hidden = true;
   clearTimeout(S.pollTimer);
   clearTimeout(S.reportTimer);
   S.reportTimer = null;
@@ -1129,6 +1191,94 @@ $("sourceForm").onsubmit = async (e) => {
   }
 };
 
+// ---------- плейлист ----------
+function renderQueue(room) {
+  const items = room.queue || [];
+  const ctl = canControl(room);
+  const key = `${ctl}|${items.map((i) => i.id).join(",")}`;
+  if (key === S.queueKey) return; // ничего не изменилось — не перерисовываем список
+  S.queueKey = key;
+  $("queueCount").textContent = String(items.length);
+  $("queueBox").classList.toggle("locked", !ctl);
+  $("queueNext").disabled = !ctl || !items.length;
+  $("queueClear").disabled = !ctl || !items.length;
+  $("queueAddBtn").disabled = !ctl;
+  const ul = $("queueList");
+  ul.innerHTML = "";
+  items.forEach((it, i) => {
+    const li = document.createElement("li");
+    li.className = "queue-item";
+    const n = document.createElement("span");
+    n.className = "qn";
+    n.textContent = String(i + 1);
+    const t = document.createElement("span");
+    t.className = "qt";
+    t.textContent = it.title || it.url;
+    t.title = it.url;
+    const play = document.createElement("button");
+    play.type = "button";
+    play.textContent = "▶";
+    play.title = "Включить сейчас";
+    play.disabled = !ctl;
+    play.onclick = () => queueOp({ op: "play", itemId: it.id });
+    const del = document.createElement("button");
+    del.type = "button";
+    del.textContent = "✕";
+    del.title = "Убрать из плейлиста";
+    del.disabled = !ctl;
+    del.onclick = () => queueOp({ op: "remove", itemId: it.id });
+    li.append(n, t, play, del);
+    ul.append(li);
+  });
+}
+
+async function queueOp(payload) {
+  if (!S.roomId) return null;
+  try {
+    const data = await api(`/${S.roomId}/queue`, { clientId, name: myName, ...payload });
+    onRoom(data.room);
+    return data.room;
+  } catch (err) {
+    if (err.code !== "locked") toast(err.message);
+    return null;
+  }
+}
+
+// Видео закончилось (по времени комнаты) — включаем следующее из плейлиста.
+// Сервер пропускает только первый запрос на данную версию, поэтому двойного переключения не будет.
+function maybeAdvance() {
+  const room = S.room, p = S.player;
+  if (!room?.queue?.length || !room.playing || !p?.ready || !canControl(room)) return;
+  const d = p.duration();
+  if (!(d > 0) || targetPos(room) < d - 0.5) return;
+  if (S.advancing === room.version) return;
+  S.advancing = room.version;
+  queueOp({ op: "next", version: room.version }).then((r) => {
+    if (!r) S.advancing = null;
+  });
+}
+
+$("queueAddBtn").onclick = async () => {
+  $("sourceError").textContent = "";
+  if (!canControl()) return toast("Плейлист меняет лидер комнаты");
+  const btn = $("queueAddBtn");
+  btn.disabled = true;
+  try {
+    const src = await sourceFromInput($("sourceUrl").value);
+    if (src.type === "file") throw new Error("В плейлист добавляются только ссылки.");
+    const room = await queueOp({ op: "add", ...src });
+    if (room) $("sourceUrl").value = "";
+  } catch (err) {
+    $("sourceError").textContent = err.message;
+  } finally {
+    btn.disabled = !canControl();
+  }
+};
+$("queueNext").onclick = () => queueOp({ op: "next", version: S.room?.version });
+$("queueClear").onclick = () => {
+  if (confirm("Очистить плейлист?")) queueOp({ op: "clear" });
+};
+
 $("fileInput").onchange = async () => {
   const file = $("fileInput").files?.[0];
   $("fileInput").value = "";
@@ -1201,6 +1351,13 @@ function openSettings() {
   $("setError").textContent = "";
   $("setTitle").value = room.title || "";
   $("setTitle").disabled = !isOwner;
+  $("setPassword").value = "";
+  $("setPassword").disabled = !isOwner;
+  $("setPassClear").checked = false;
+  $("setPassClear").disabled = !isOwner || !room.locked;
+  $("setPassHint").textContent = room.locked
+    ? "Сейчас комната закрыта паролем. Введи новый, чтобы сменить (всем придётся ввести его заново), или отметь «Убрать пароль»."
+    : "Без пароля войти может любой, у кого есть ссылка. Пароль: от 4 до 64 символов.";
   for (const r of document.querySelectorAll('input[name="setMode"]')) {
     r.checked = r.value === (room.mode || "all");
     r.disabled = !isOwner;
@@ -1252,6 +1409,15 @@ $("settingsForm").onsubmit = async (e) => {
     patch.title = $("setTitle").value.trim();
     patch.mode = document.querySelector('input[name="setMode"]:checked')?.value || "all";
     patch.isPublic = document.querySelector('input[name="setVis"]:checked')?.value === "public";
+    const pw = $("setPassword").value;
+    if ($("setPassClear").checked) patch.password = "";
+    else if (pw) {
+      if (pw.length < 4) {
+        $("setError").textContent = "Пароль: минимум 4 символа.";
+        return;
+      }
+      patch.password = pw;
+    }
   }
   const lid = $("setLeader").value;
   if (lid && lid !== room.leaderId) patch.leaderId = lid;
@@ -1312,9 +1478,9 @@ async function loadPublicRooms() {
       const main = document.createElement("span");
       main.className = "pi-main";
       const t = document.createElement("b");
-      t.textContent = r.title || `Комната ${r.id}`;
+      t.textContent = (r.locked ? "🔒 " : "") + (r.title || `Комната ${r.id}`);
       const sub = document.createElement("small");
-      sub.textContent = (r.watching ? `Смотрят: ${r.watching}` : "Видео ещё не выбрано") + (r.mode === "leader" ? " · управляет лидер" : "");
+      sub.textContent = (r.locked ? "Нужен пароль" : r.watching ? `Смотрят: ${r.watching}` : "Видео ещё не выбрано") + (r.mode === "leader" ? " · управляет лидер" : "");
       main.append(t, sub);
       const cnt = document.createElement("span");
       cnt.className = "pi-count";

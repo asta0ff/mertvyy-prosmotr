@@ -21,6 +21,7 @@ const SOURCE_TYPES = new Set(["youtube", "rutube", "video", "file"]);
 
 // ---------- защита ----------
 const MAX_ROOMS = 2000;          // не больше комнат на сервере (защита от спама)
+const MAX_QUEUE = 50;            // не больше видео в плейлисте комнаты
 const MAX_MEMBERS = 50;          // не больше людей в одной комнате
 const TRUST_PROXY = process.env.TRUST_PROXY !== "0"; // за прокси Render берём IP из X-Forwarded-For
 
@@ -136,9 +137,10 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
 
 // ---------- утилиты ----------
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, extra) {
     super(message);
     this.status = status;
+    this.extra = extra;
   }
 }
 
@@ -169,6 +171,9 @@ const roomDto = (r) => ({
   ownerId: r.ownerId || null,
   leaderId: r.leaderId || null,
   isPublic: !!r.isPublic,
+  locked: !!r.passHash,
+  queue: (r.queue || []).map(({ id, type, url, title }) => ({ id, type, url, title })),
+  qv: r.qv || 0,
 });
 
 // Может ли клиент управлять плеером (пауза, перемотка, смена видео)
@@ -180,6 +185,50 @@ function assertControl(room, clientId) {
     const leader = room.members.get(room.leaderId)?.name;
     throw new HttpError(403, leader ? `Сейчас управляет лидер: ${leader}.` : "Сейчас управляет лидер комнаты.");
   }
+}
+
+// ---------- пароль комнаты ----------
+const hashPassword = (pw, salt) => crypto.scryptSync(pw, salt, 32).toString("hex");
+
+function validatePassword(pw) {
+  if (pw.length < 4 || pw.length > 64) throw new HttpError(400, "Пароль: от 4 до 64 символов.");
+}
+
+function setPassword(room, pw) {
+  room.passSalt = crypto.randomBytes(16).toString("hex");
+  room.passHash = hashPassword(pw, room.passSalt);
+  room.allowed = []; // все, кто входил по старому паролю, должны ввести новый
+}
+
+function checkPassword(room, pw) {
+  const a = Buffer.from(hashPassword(pw, room.passSalt), "hex");
+  const b = Buffer.from(room.passHash, "hex");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function hasAccess(room, clientId) {
+  if (!room.passHash) return true;
+  return room.ownerId === clientId || (room.allowed || []).includes(clientId);
+}
+
+function joinRoom(room, body, ip) {
+  const clientId = cleanClientId(body.clientId);
+  if (!room.passHash) return { room: roomDto(room) };
+  const byIp = `joinfail:${ip}:${room.id}`, byRoom = `joinfail:${room.id}`;
+  if (peek(byIp) >= 8 || peek(byRoom) >= 30) throw new HttpError(429, "Слишком много попыток. Подождите 5 минут.");
+  const pw = String(body.password ?? "").slice(0, 64);
+  if (!checkPassword(room, pw)) {
+    hit(byIp, 300000);
+    hit(byRoom, 300000);
+    throw new HttpError(403, "Неверный пароль.");
+  }
+  room.allowed = room.allowed || [];
+  if (!room.allowed.includes(clientId)) {
+    room.allowed.push(clientId);
+    if (room.allowed.length > 200) room.allowed.shift();
+  }
+  dirty = true;
+  return { room: roomDto(room) };
 }
 
 function getRoom(rawId) {
@@ -278,12 +327,9 @@ function setState(room, body) {
   return { room: roomDto(room) };
 }
 
-function setSource(room, body) {
-  const clientId = cleanClientId(body.clientId);
-  const name = cleanName(body.name);
+function cleanSource(body) {
   const type = String(body.type || "");
   if (!SOURCE_TYPES.has(type)) throw new HttpError(400, "Неизвестный тип видео.");
-
   let url = "";
   if (type !== "file") {
     url = String(body.url || "").trim().slice(0, 2000);
@@ -292,6 +338,53 @@ function setSource(room, body) {
     if (u.protocol !== "https:" && u.protocol !== "http:") throw new HttpError(400, "Ссылка должна начинаться с https://");
   }
   const title = String(body.title || "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 200) || "Видео";
+  return { type, url, title };
+}
+
+// Плейлист комнаты: add / remove / clear / play (включить выбранное) / next (следующее)
+function queueAction(room, body) {
+  const clientId = cleanClientId(body.clientId);
+  const name = cleanName(body.name);
+  const now = Date.now();
+  assertControl(room, clientId);
+  room.queue = room.queue || [];
+  const op = String(body.op || "");
+  if (op === "add") {
+    if (room.queue.length >= MAX_QUEUE) throw new HttpError(400, `Плейлист заполнен (максимум ${MAX_QUEUE}).`);
+    const item = cleanSource(body);
+    if (item.type === "file") throw new HttpError(400, "Свои файлы в плейлист не добавляются — только ссылки.");
+    room.queue.push({ id: crypto.randomBytes(5).toString("hex"), ...item });
+    addMessage(room, { name: "Мёртвый просмотр", kind: "system", body: `${name} добавил в плейлист: ${item.title}` });
+  } else if (op === "remove") {
+    room.queue = room.queue.filter((i) => i.id !== String(body.itemId));
+  } else if (op === "clear") {
+    room.queue = [];
+  } else if (op === "play" || op === "next") {
+    // «next» присылают все клиенты сразу, когда серия закончилась: срабатывает только первый (по номеру версии)
+    if (op === "next" && Number(body.version) !== room.version) return { room: roomDto(room) };
+    const idx = op === "next" ? 0 : room.queue.findIndex((i) => i.id === String(body.itemId));
+    if (idx < 0 || !room.queue[idx]) {
+      if (op === "next") return { room: roomDto(room) };
+      throw new HttpError(404, "Этого видео уже нет в плейлисте.");
+    }
+    const [item] = room.queue.splice(idx, 1);
+    Object.assign(room, {
+      source: { type: item.type, url: item.url, title: item.title },
+      playing: true, position: 0, rate: 1,
+      by: name, updatedAt: now, version: room.version + 1,
+    });
+    addMessage(room, { name: "Мёртвый просмотр", kind: "system", body: `${name} включил: ${item.title}` });
+  } else throw new HttpError(400, "Неизвестное действие с плейлистом.");
+  room.qv = (room.qv || 0) + 1;
+  touchMember(room, clientId, name, now);
+  dirty = true;
+  return { room: roomDto(room) };
+}
+
+function setSource(room, body) {
+  const clientId = cleanClientId(body.clientId);
+  const name = cleanName(body.name);
+  const { type, url, title } = cleanSource(body);
   const now = Date.now();
   assertControl(room, clientId);
   Object.assign(room, {
@@ -314,6 +407,8 @@ function setSettings(room, body) {
   const isOwner = room.ownerId === clientId;
   const isLeader = room.leaderId === clientId;
   if (!isOwner && !isLeader) throw new HttpError(403, "Менять настройки может владелец комнаты или лидер.");
+  const newPassword = isOwner && body.password !== undefined ? String(body.password) : null;
+  if (newPassword) validatePassword(newPassword);
 
   const notes = [];
   if (body.leaderId !== undefined && body.leaderId !== room.leaderId) {
@@ -334,6 +429,20 @@ function setSettings(room, body) {
     if (body.isPublic !== undefined && !!body.isPublic !== !!room.isPublic) {
       room.isPublic = !!body.isPublic;
       notes.push(room.isPublic ? "комната стала публичной" : "комната стала приватной");
+    }
+    if (newPassword !== null) {
+      if (newPassword === "") {
+        if (room.passHash) {
+          room.passHash = null;
+          room.passSalt = null;
+          room.allowed = [];
+          notes.push("пароль убран");
+        }
+      } else {
+        const had = !!room.passHash;
+        setPassword(room, newPassword);
+        notes.push(had ? "пароль изменён" : "комната закрыта паролем");
+      }
     }
     if (body.title !== undefined) {
       const title = String(body.title).replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 60);
@@ -361,7 +470,8 @@ function publicRooms() {
       title: r.title || "",
       count,
       mode: r.mode || "all",
-      watching: r.source ? r.source.title : "",
+      locked: !!r.passHash,
+      watching: r.passHash ? "" : r.source ? r.source.title : "",
       lastActiveAt: r.lastActiveAt,
     });
   }
@@ -423,15 +533,21 @@ async function handleApi(req, res, pathname) {
     data = publicRooms();
   } else if (!action) {
     if (req.method !== "GET") throw new HttpError(405, "Метод не поддерживается.");
-    data = { room: roomDto(getRoomOrMiss(rawId, ip)) };
+    const r = getRoomOrMiss(rawId, ip);
+    data = { room: r.passHash ? { id: r.id, locked: true, title: r.title || "" } : roomDto(r) };
   } else {
     if (req.method !== "POST") throw new HttpError(405, "Метод не поддерживается.");
     const room = getRoomOrMiss(rawId, ip);
     const body = await readBody(req);
+    if (action !== "join" && action !== "leave" && !hasAccess(room, String(body.clientId ?? ""))) {
+      throw new HttpError(401, "Комната закрыта паролем.", { code: "locked" });
+    }
     switch (action) {
+      case "join": data = joinRoom(room, body, ip); break;
       case "sync": data = sync(room, body); break;
       case "state": data = setState(room, body); break;
       case "source": data = setSource(room, body); break;
+      case "queue": data = queueAction(room, body); break;
       case "settings": data = setSettings(room, body); break;
       case "messages": data = postMessage(room, body); break;
       case "leave": data = leave(room, body); break;
@@ -496,7 +612,7 @@ const server = http.createServer(async (req, res) => {
     }
     serveStatic(res, pathname);
   } catch (e) {
-    if (e instanceof HttpError) return sendJson(res, e.status, { error: e.message });
+    if (e instanceof HttpError) return sendJson(res, e.status, { error: e.message, ...(e.extra || {}) });
     console.error("Ошибка:", e);
     sendJson(res, 500, { error: "Внутренняя ошибка сервера." });
   }
